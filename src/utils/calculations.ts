@@ -6,6 +6,7 @@ import type {
   CicloFechas,
   EstadoHucha,
   MovimientoHucha,
+  CicloCerrado,
 } from '../types';
 
 export interface ResumenFinanciero {
@@ -575,10 +576,11 @@ export const ejecutarRolloverDiarioAutomatico = (
       continue;
     }
 
-    const finCicloTimestamp = ciclo.fechaFin.getTime();
+    const cursorMediodia = new Date(fechaCursor.getFullYear(), fechaCursor.getMonth(), fechaCursor.getDate(), 12, 0, 0);
+    const finMediodia = new Date(ciclo.fechaFin.getFullYear(), ciclo.fechaFin.getMonth(), ciclo.fechaFin.getDate(), 12, 0, 0);
     const diasRestantesEnEseDia = Math.max(
       1,
-      Math.round((finCicloTimestamp - inicioDia.getTime()) / unDiaMs) + 1
+      Math.round((finMediodia.getTime() - cursorMediodia.getTime()) / unDiaMs) + 1
     );
 
     const ingresosExtraHastaEseDia = transacciones
@@ -704,5 +706,149 @@ export const ejecutarRolloverDiarioAutomatico = (
     nuevoEstadoHucha,
     nuevaRacha: rachaCalculada,
     mensajeToast,
+  };
+};
+
+/**
+ * Genera el registro de ciclo cerrado para archivar automáticamente en historialCiclos
+ */
+export const generarCierreCicloAutomatico = (
+  mesCicloCerrado: string,
+  diaInicioCiclo: number,
+  config: ConfiguracionMensual,
+  gastosFijos: GastoFijo[],
+  transacciones: TransaccionVariable[],
+  categorias: CategoriaVariable[],
+  hucha?: EstadoHucha
+): CicloCerrado => {
+  const resumen = calcularResumenFinanciero(
+    config.ingresosMensuales,
+    config.objetivoAhorro,
+    gastosFijos,
+    transacciones,
+    mesCicloCerrado,
+    diaInicioCiclo,
+    hucha
+  );
+
+  const ciclo = resumen.ciclo;
+  const inicioTimestamp = ciclo.fechaInicio.getTime();
+  const finTimestamp = ciclo.fechaFin.getTime();
+
+  const gastosCiclo = transacciones.filter((tx) => {
+    if (tx.tipo !== 'gasto' || !tx.fecha || tx.confirmado === false) return false;
+    const t = new Date(tx.fecha).getTime();
+    return t >= inicioTimestamp && t <= finTimestamp;
+  });
+
+  const unDiaMs = 24 * 60 * 60 * 1000;
+  const mapaGastoPorDia = new Map<string, number>();
+  let curTime = inicioTimestamp;
+  while (curTime <= finTimestamp) {
+    const d = new Date(curTime);
+    const k = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+      d.getDate()
+    ).padStart(2, '0')}`;
+    mapaGastoPorDia.set(k, 0);
+    curTime += unDiaMs;
+  }
+
+  gastosCiclo.forEach((tx) => {
+    const d = new Date(tx.fecha);
+    const k = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+      d.getDate()
+    ).padStart(2, '0')}`;
+    if (mapaGastoPorDia.has(k)) {
+      mapaGastoPorDia.set(k, (mapaGastoPorDia.get(k) || 0) + (Number(tx.importe) || 0));
+    }
+  });
+
+  const limiteDiarioMedio =
+    ciclo.diasTotalesCiclo > 0
+      ? resumen.presupuestoVariableTotal / ciclo.diasTotalesCiclo
+      : 0;
+
+  let diasGastoCero = 0;
+  let diasVerdes = 0;
+  mapaGastoPorDia.forEach((gastoDia) => {
+    if (gastoDia === 0) diasGastoCero += 1;
+    if (gastoDia <= limiteDiarioMedio) diasVerdes += 1;
+  });
+
+  const mapaComercios = new Map<string, { total: number; visitas: number; nombre: string }>();
+  gastosCiclo.forEach((tx) => {
+    const norm = (tx.comercio || 'Comercio').trim().toUpperCase();
+    const actual = mapaComercios.get(norm) || {
+      nombre: tx.comercio || 'Comercio',
+      total: 0,
+      visitas: 0,
+    };
+    actual.total += Number(tx.importe) || 0;
+    actual.visitas++;
+    mapaComercios.set(norm, actual);
+  });
+  const topComercio = Array.from(mapaComercios.values()).sort(
+    (a, b) => b.total - a.total
+  )[0] || {
+    nombre: 'Sin gastos',
+    total: 0,
+    visitas: 0,
+  };
+
+  const ingresosTotales = config.ingresosMensuales + resumen.ingresosExtraCiclo;
+  const ahorroRealConseguido = Math.max(
+    0,
+    ingresosTotales - resumen.totalDesembolsoRealFijos - resumen.gastadoVariableAcumulado
+  );
+
+  const catAnalisis = categorias.map((c) => {
+    const gastado = gastosCiclo
+      .filter((tx) => tx.categoriaId === c.id)
+      .reduce((sum, tx) => sum + (Number(tx.importe) || 0), 0);
+    const desviacion = Math.round((gastado - c.presupuesto) * 100) / 100;
+    const ratio = c.presupuesto > 0 ? gastado / c.presupuesto : 1;
+    return {
+      nombre: c.nombre,
+      gastado,
+      presupuesto: c.presupuesto,
+      desviacion,
+      ratio,
+    };
+  });
+  catAnalisis.sort((a, b) => a.ratio - b.ratio);
+  const categoriaMejor = catAnalisis[0];
+  const categoriaPeor = catAnalisis[catAnalisis.length - 1];
+
+  return {
+    id: `ciclo-${ciclo.etiquetaRango.replace(/\s+/g, '-').toLowerCase()}-${Date.now()}`,
+    mes: ciclo.etiquetaRango,
+    etiquetaRango: ciclo.etiquetaRango,
+    fechaInicio: ciclo.fechaInicio.toISOString(),
+    fechaFin: ciclo.fechaFin.toISOString(),
+    cerradoEn: new Date().toISOString(),
+    ingresosTotales,
+    gastosFijosTotales: resumen.impactoGastosFijos,
+    gastoVariableTotal: resumen.gastadoVariableAcumulado,
+    ahorroObjetivo: config.objetivoAhorro,
+    ahorroRealConseguido,
+    diasGastoCero,
+    diasVerdes,
+    topComercio,
+    categoriaMejor: categoriaMejor
+      ? {
+          nombre: categoriaMejor.nombre,
+          gastado: categoriaMejor.gastado,
+          presupuesto: categoriaMejor.presupuesto,
+          desviacion: categoriaMejor.desviacion,
+        }
+      : undefined,
+    categoriaPeor: categoriaPeor
+      ? {
+          nombre: categoriaPeor.nombre,
+          gastado: categoriaPeor.gastado,
+          presupuesto: categoriaPeor.presupuesto,
+          desviacion: categoriaPeor.desviacion,
+        }
+      : undefined,
   };
 };

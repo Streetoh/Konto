@@ -30,28 +30,37 @@ export const procesarTextoNotificacion = (
 
   const lower = texto.toLowerCase();
 
-  // 2. Detección de Tipo ('ingreso' vs 'gasto')
-  const patronesIngreso = [
-    'received from',
-    'received',
-    'credited with',
-    'credited',
-    'laekumine',
-    'recibido',
-    'recibida',
-    'ingreso',
-    'abono',
-    'nomina',
-    'nómina',
-    'salary',
-    'transferencia a tu favor',
-  ];
+  // CRÍTICO: SÓLO DETECTAR NOTIFICACIONES QUE CONTENGAN "RECEIVED" O "PAID" (HAS BEEN SENT TO...)
+  const isReceived = lower.includes('received');
+  const isPaid =
+    lower.includes('paid') ||
+    lower.includes('has been sent to') ||
+    lower.includes('sent to');
 
-  const esIngreso =
-    patronesIngreso.some((p) => lower.includes(p)) ||
-    (texto.includes('+') && !lower.includes('paid') && !lower.includes('pago') && !lower.includes('compra'));
+  if (!isReceived && !isPaid) {
+    return {
+      importe: 0,
+      tipo: 'gasto',
+      comercio: '',
+      categoriaId: '',
+      categoriaSugerida: false,
+      rawText: textoRaw,
+    };
+  }
 
-  const tipo: 'gasto' | 'ingreso' = esIngreso ? 'ingreso' : 'gasto';
+  // Tipo estricto: RECEIVED = ingreso, PAID / HAS BEEN SENT TO = gasto
+  let tipo: 'gasto' | 'ingreso' = 'gasto';
+  if (isReceived && !isPaid) {
+    tipo = 'ingreso';
+  } else if (isPaid && !isReceived) {
+    tipo = 'gasto';
+  } else {
+    const idxReceived = lower.indexOf('received');
+    const idxPaid = lower.includes('paid') ? lower.indexOf('paid') : Infinity;
+    const idxSent = lower.includes('sent to') ? lower.indexOf('sent to') : Infinity;
+    const minExpense = Math.min(idxPaid, idxSent);
+    tipo = idxReceived < minExpense ? 'ingreso' : 'gasto';
+  }
 
   // 3. Extracción de Importe Numérico
   // Soporta formatos: "14.80 EUR", "14,80 EUR", "14.80€", "1500.00 EUR", "$25.00", "24.50"
@@ -89,17 +98,16 @@ export const procesarTextoNotificacion = (
   let comercioExtraido = '';
 
   // Conectores que introducen directamente el comercio/destinatario:
-  // "paid at", "paid to", "received from", "credited with ... from", "payment of ... to", "en ", "from "
   const patronesConectores = [
-    /(?:paid at|makstud kohas)\s+(.+)$/i,
-    /(?:paid to|makse saajale|payment to)\s+(.+)$/i,
+    /(?:has been sent to)\s+(.+)$/i,
+    /(?:sent to)\s+(.+)$/i,
+    /(?:paid at)\s+(.+)$/i,
+    /(?:paid to)\s+(.+)$/i,
+    /(?:payment to)\s+(.+)$/i,
     /(?:payment of [^,.]+ to)\s+(.+)$/i,
-    /(?:received from|saadud saatjalt)\s+(.+)$/i,
-    /(?:credited with [^,.]+ from)\s+(.+)$/i,
-    /(?:\bfrom\b)\s+(.+)$/i,
-    /(?:\ben\b)\s+(.+)$/i,
-    /(?:\bto\b)\s+(.+)$/i,
-    /(?:pago con tarjeta en|compra en)\s+(.+)$/i,
+    /(?:received from)\s+(.+)$/i,
+    /(?:received)\s+(.+)$/i,
+    /(?:paid)\s+(.+)$/i,
   ];
 
   for (const patron of patronesConectores) {
@@ -167,7 +175,7 @@ export const procesarTextoNotificacion = (
 
   // Si tras la limpieza quedó vacío
   if (!comercioLimpio) {
-    comercioLimpio = tipo === 'ingreso' ? 'Ingreso Bancario' : 'Comercio Swedbank';
+    comercioLimpio = tipo === 'ingreso' ? 'Ingreso Swedbank' : 'Gasto Swedbank';
   }
 
   // 5. Coincidencia con el Diccionario Inteligente (Mayúsculas)

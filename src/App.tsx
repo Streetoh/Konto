@@ -43,6 +43,7 @@ import {
   obtenerCicloActivoHoy,
   calcularRachaDiasVerdes,
   ejecutarRolloverDiarioAutomatico,
+  generarCierreCicloAutomatico,
 } from './utils/calculations';
 import { procesarTextoNotificacion, extraerPalabraClaveParaAprender } from './utils/notificationParser';
 import { Header } from './components/Header';
@@ -289,7 +290,29 @@ export function App() {
 
   // Simulación y procesado de notificaciones bancarias
   const handleSimularTextoNotificacion = useCallback((texto: string, packageName?: string) => {
-    // 1. Registrar en lista de notificaciones crudas para auditoría en Ajustes
+    // 1. Filtrado estricto Swedbank: SÓLO detectar RECEIVED o PAID (HAS BEEN SENT TO...)
+    const lower = texto.toLowerCase();
+    const isReceived = lower.includes('received');
+    const isPaid =
+      lower.includes('paid') ||
+      lower.includes('has been sent to') ||
+      lower.includes('sent to');
+
+    if (!isReceived && !isPaid) {
+      console.log('[Konto] Notificación Swedbank descartada: no contiene RECEIVED ni PAID/SENT TO:', texto);
+      return;
+    }
+
+    // 2. Procesar con el motor inteligente
+    const parsed = procesarTextoNotificacion(
+      texto,
+      diccionarioRef.current,
+      categoriasRef.current
+    );
+
+    if (parsed.importe <= 0) return;
+
+    // Registrar en auditoría
     setNotificacionesCrudas((prev) => [
       {
         id: `raw-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
@@ -300,12 +323,6 @@ export function App() {
       ...prev,
     ].slice(0, 10));
 
-    // 2. Procesar con el motor inteligente
-    const parsed = procesarTextoNotificacion(
-      texto,
-      diccionarioRef.current,
-      categoriasRef.current
-    );
     const catEncontrada = categoriasRef.current.find((c) => c.id === parsed.categoriaId);
 
     const nuevaTx: TransaccionVariable = {
@@ -327,54 +344,123 @@ export function App() {
       comercio: parsed.comercio,
       importe: parsed.importe,
       tipo: parsed.tipo,
-      categoriaNombre: catEncontrada ? catEncontrada.nombre : 'Sin clasificar',
+      categoriaNombre:
+        parsed.tipo === 'ingreso'
+          ? 'Ingreso Swedbank (+)'
+          : catEncontrada
+          ? catEncontrada.nombre
+          : 'Sin clasificar',
       categoriaSugerida: parsed.categoriaSugerida,
     });
   }, []);
 
+  // 3.0 REINICIO AUTOMÁTICO DE CICLO (DÍA DE COBRO / DÍA 10)
+  const verificarReinicioCicloAutomatico = useCallback(() => {
+    const diaInicio = config.diaInicioCiclo || 10;
+    const cicloEsperado = obtenerCicloActivoHoy(diaInicio);
+
+    if (config.mesActual && config.mesActual !== cicloEsperado) {
+      console.log(`[Konto] Cambio automático de ciclo detectado: ${config.mesActual} -> ${cicloEsperado}`);
+
+      // 1. Barrido de Hucha para los días restantes del ciclo que finaliza (incluyendo el último día 9)
+      const resRollover = ejecutarRolloverDiarioAutomatico(
+        config,
+        gastosFijos,
+        transacciones,
+        hucha,
+        rachaDiasVerdes
+      );
+
+      const huchaActualizada = resRollover.huboCambios ? resRollover.nuevoEstadoHucha : hucha;
+      const rachaActualizada = resRollover.huboCambios ? resRollover.nuevaRacha : rachaDiasVerdes;
+
+      if (resRollover.huboCambios) {
+        setHucha(huchaActualizada);
+        setRachaDiasVerdes(rachaActualizada);
+      }
+
+      // 2. Archivar el ciclo recién concluido en el historial de ciclos
+      const cicloArchivado = generarCierreCicloAutomatico(
+        config.mesActual,
+        diaInicio,
+        config,
+        gastosFijos,
+        transacciones,
+        categorias,
+        huchaActualizada
+      );
+
+      setHistorialCiclos((prev) => {
+        if (prev.some((c) => c.id === cicloArchivado.id || c.etiquetaRango === cicloArchivado.etiquetaRango)) {
+          return prev;
+        }
+        return [cicloArchivado, ...prev];
+      });
+
+      // 3. Reiniciar los estados de pago de los gastos fijos para el nuevo ciclo
+      setGastosFijos((prev) => prev.map((g) => ({ ...g, pagado: false })));
+
+      // 4. Actualizar mesActual al nuevo ciclo
+      setConfig((prev) => ({ ...prev, mesActual: cicloEsperado }));
+
+      // 5. Toast informativo para el usuario
+      setToastNotificacion({
+        id: `toast-ciclo-auto-${Date.now()}`,
+        comercio: `¡Nuevo Ciclo ${cicloEsperado} Iniciado!`,
+        importe: cicloArchivado.ahorroRealConseguido,
+        tipo: 'ingreso',
+        categoriaNombre: `Ciclo ${cicloArchivado.etiquetaRango} archivado y gastos fijos renovados`,
+        categoriaSugerida: false,
+      });
+
+      vibrate(30);
+    }
+  }, [config, gastosFijos, transacciones, hucha, rachaDiasVerdes, categorias]);
+
   // 3.1 MOTOR DE ROLLOVER AUTOMÁTICO AL FINALIZAR EL DÍA (HUCHA KONTO)
   const ejecutarVerificacionRollover = useCallback(
     (notificar = true) => {
-      setHucha((prevHucha) => {
-        const res = ejecutarRolloverDiarioAutomatico(
-          config,
-          gastosFijos,
-          transacciones,
-          prevHucha,
-          rachaDiasVerdes
-        );
+      // 1. Comprobar primero si procede reiniciar el ciclo
+      verificarReinicioCicloAutomatico();
 
-        if (res.huboCambios) {
-          if (res.totalAportado > 0) {
-            setRachaDiasVerdes(res.nuevaRacha);
-            if (notificar) {
-              setToastNotificacion({
-                id: `toast-rollover-${Date.now()}`,
-                comercio: 'Hucha Konto (Fin del día)',
-                importe: res.totalAportado,
-                tipo: 'ingreso',
-                categoriaNombre: 'Rollover automático nocturno',
-                categoriaSugerida: false,
-              });
-              vibrate(25);
-              if (
-                typeof window !== 'undefined' &&
-                window.AndroidBridge &&
-                typeof window.AndroidBridge.showRolloverNotification === 'function'
-              ) {
-                window.AndroidBridge.showRolloverNotification(
-                  res.totalAportado,
-                  res.diasProcesados.join(', ')
-                );
-              }
+      // 2. Ejecutar el barrido de días pasados no transferidos
+      const res = ejecutarRolloverDiarioAutomatico(
+        config,
+        gastosFijos,
+        transacciones,
+        hucha,
+        rachaDiasVerdes
+      );
+
+      if (res.huboCambios) {
+        setHucha(res.nuevoEstadoHucha);
+        if (res.totalAportado > 0) {
+          setRachaDiasVerdes(res.nuevaRacha);
+          if (notificar) {
+            setToastNotificacion({
+              id: `toast-rollover-${Date.now()}`,
+              comercio: 'Hucha Konto (Fin del día)',
+              importe: res.totalAportado,
+              tipo: 'ingreso',
+              categoriaNombre: 'Rollover automático nocturno',
+              categoriaSugerida: false,
+            });
+            vibrate(25);
+            if (
+              typeof window !== 'undefined' &&
+              window.AndroidBridge &&
+              typeof window.AndroidBridge.showRolloverNotification === 'function'
+            ) {
+              window.AndroidBridge.showRolloverNotification(
+                res.totalAportado,
+                res.diasProcesados.join(', ')
+              );
             }
           }
-          return res.nuevoEstadoHucha;
         }
-        return prevHucha;
-      });
+      }
     },
-    [config, gastosFijos, transacciones, rachaDiasVerdes]
+    [config, gastosFijos, transacciones, hucha, rachaDiasVerdes, verificarReinicioCicloAutomatico]
   );
 
   const handleToggleAutoRollover = (habilitado: boolean) => {
@@ -550,6 +636,17 @@ export function App() {
       }
 
       if (combined.trim()) {
+        const lowerCombined = combined.toLowerCase();
+        const isReceived = lowerCombined.includes('received');
+        const isPaid =
+          lowerCombined.includes('paid') ||
+          lowerCombined.includes('has been sent to') ||
+          lowerCombined.includes('sent to');
+
+        if (!isReceived && !isPaid) {
+          return;
+        }
+
         handleSimularTextoNotificacion(combined.trim(), packageName || 'ee.swedbank.mobile');
       }
     };
@@ -561,12 +658,39 @@ export function App() {
         return;
       }
 
+      const rawLower = (data.rawText || '').toLowerCase();
+      const isReceived = rawLower.includes('received') || data.tipo === 'ingreso';
+      const isPaid =
+        rawLower.includes('paid') ||
+        rawLower.includes('has been sent to') ||
+        rawLower.includes('sent to') ||
+        data.tipo === 'gasto';
+
+      // SÓLO DETECTAR NOTIFICACIONES CON RECEIVED O PAID (HAS BEEN SENT TO...)
+      if (!isReceived && !isPaid) {
+        return;
+      }
+
       const isConfirmed = Boolean(data.confirmado);
+      let tipoDetectado: 'gasto' | 'ingreso' = 'gasto';
+      if (isReceived && !isPaid) {
+        tipoDetectado = 'ingreso';
+      } else if (isPaid && !isReceived) {
+        tipoDetectado = 'gasto';
+      } else if (rawLower.includes('received') && (rawLower.includes('paid') || rawLower.includes('sent to'))) {
+        const idxReceived = rawLower.indexOf('received');
+        const idxPaid = rawLower.includes('paid') ? rawLower.indexOf('paid') : Infinity;
+        const idxSent = rawLower.includes('sent to') ? rawLower.indexOf('sent to') : Infinity;
+        tipoDetectado = idxReceived < Math.min(idxPaid, idxSent) ? 'ingreso' : 'gasto';
+      } else {
+        tipoDetectado = data.tipo === 'ingreso' ? 'ingreso' : 'gasto';
+      }
+
       const nuevaTx: TransaccionVariable = {
         id: data.id,
         fecha: new Date().toISOString(),
         importe: data.importe,
-        tipo: 'gasto',
+        tipo: tipoDetectado,
         comercio: data.comercio,
         categoriaId: data.categoriaId,
         confirmado: isConfirmed,
@@ -597,8 +721,8 @@ export function App() {
         id: data.id,
         comercio: data.comercio,
         importe: data.importe,
-        tipo: 'gasto',
-        categoriaNombre: data.categoriaNombre,
+        tipo: tipoDetectado,
+        categoriaNombre: tipoDetectado === 'ingreso' ? 'Ingreso Swedbank (+)' : data.categoriaNombre,
         categoriaSugerida: !isConfirmed,
         confirmado: isConfirmed,
       });
@@ -676,6 +800,7 @@ export function App() {
           categoriaId: string;
           nombreCategoria: string;
           confirmado: boolean;
+          tipo?: 'gasto' | 'ingreso';
         }> = JSON.parse(pendingStr || '[]');
 
         const confirmedStr = window.AndroidBridge.getConfirmedTxIdsJson?.() || '[]';
@@ -689,11 +814,12 @@ export function App() {
             for (const item of pendingItems) {
               if (!existentes.has(item.txId) && item.monto > 0) {
                 const isConfirmed = Boolean(item.confirmado) || confirmedSet.has(item.txId);
+                const itemTipo = item.tipo || 'gasto';
                 nuevasParaAgregar.push({
                   id: item.txId,
                   fecha: new Date().toISOString(),
                   importe: item.monto,
-                  tipo: 'gasto',
+                  tipo: itemTipo,
                   comercio: item.comercio,
                   categoriaId: item.categoriaId,
                   confirmado: isConfirmed,

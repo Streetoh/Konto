@@ -183,6 +183,7 @@ export type TabType = 'inicio' | 'analisis' | 'fijos' | 'ajustes';
 export interface GastoDetectadoPayload {
   id: string;
   importe: number;
+  tipo?: 'gasto' | 'ingreso';
   comercio: string;
   categoriaId: string;
   categoriaNombre: string;

@@ -681,7 +681,8 @@ class MainActivity : AppCompatActivity() {
         comercio: String,
         categoriaId: String,
         nombreCategoria: String,
-        confirmado: Boolean = false
+        confirmado: Boolean = false,
+        tipo: String = "gasto"
     ) {
         runOnUiThread {
             if (!isReactReady) {
@@ -698,6 +699,7 @@ class MainActivity : AppCompatActivity() {
                     put("categoriaId", categoriaId)
                     put("nombreCategoria", nombreCategoria)
                     put("confirmado", confirmado)
+                    put("tipo", tipo)
                     put("timestamp", System.currentTimeMillis())
                 }
                 array.put(item)
@@ -712,6 +714,7 @@ class MainActivity : AppCompatActivity() {
             val safeComercio = escapeJsString(comercio)
             val safeCatId = escapeJsString(categoriaId)
             val safeCatNombre = escapeJsString(nombreCategoria)
+            val safeTipo = escapeJsString(tipo)
 
             val jsCode = """
                 (function() {
@@ -724,7 +727,8 @@ class MainActivity : AppCompatActivity() {
                             categoriaNombre: '$safeCatNombre',
                             rawText: '$safeTitle. $safeText',
                             packageName: '$safePkg',
-                            confirmado: $confirmado
+                            confirmado: $confirmado,
+                            tipo: '$safeTipo'
                         });
                     } else if (typeof window.onBankNotificationReceived === 'function') {
                         window.onBankNotificationReceived('$safeTitle', '$safeText', '$safePkg');
@@ -851,6 +855,7 @@ class MainActivity : AppCompatActivity() {
                     val comercio = item.optString("comercio", "")
                     val catId = item.optString("categoriaId", "")
                     val catNombre = item.optString("nombreCategoria", "")
+                    val tipo = item.optString("tipo", "gasto")
 
                     if (discardedSet.contains(txId)) {
                         Log.d(TAG, "Notificación omitida por descarte previo: $txId")
@@ -860,7 +865,7 @@ class MainActivity : AppCompatActivity() {
                     val isConfirmed = confirmedSet.contains(txId) || item.optBoolean("confirmado", false)
 
                     if (txId.isNotEmpty() && monto > 0) {
-                        dispatchTransactionDetails(title, text, pkg, txId, monto, comercio, catId, catNombre, isConfirmed)
+                        dispatchTransactionDetails(title, text, pkg, txId, monto, comercio, catId, catNombre, isConfirmed, tipo)
                     } else {
                         dispatchNotification(title, text, pkg)
                     }

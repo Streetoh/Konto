@@ -96,57 +96,41 @@ class BankNotificationListener : NotificationListenerService() {
         }
 
         val combinedContent = "$title $text $subText $infoText".trim()
+        val lower = combinedContent.lowercase()
 
-        // 3. Extraer importe monetario: si no hay un importe numérico positivo, no es una compra
-        val monto = KontoNotificationManager.extraerMonto(combinedContent)
-        if (monto <= 0.0) {
+        // CRÍTICO: SÓLO DETECTAR NOTIFICACIONES QUE CONTENGAN "RECEIVED" O "PAID" (HAS BEEN SENT TO...)
+        val isReceived = lower.contains("received")
+        val isPaid = lower.contains("paid") || lower.contains("has been sent to") || lower.contains("sent to")
+
+        if (!isReceived && !isPaid) {
+            Log.d(TAG, "Notificación Swedbank descartada (no contiene 'received' ni 'paid'/'sent to'): $combinedContent")
             return
         }
 
-        // 4. Confirmar que la notificación contiene términos monetarios o de pago
-        val hasCurrency = combinedContent.contains("EUR", ignoreCase = true) ||
-                combinedContent.contains("€") ||
-                combinedContent.contains("$") ||
-                combinedContent.contains("£") ||
-                combinedContent.contains("kr", ignoreCase = true)
+        // Tipo estricto: RECEIVED = ingreso, PAID / HAS BEEN SENT TO = gasto
+        val tipo = if (isReceived && !isPaid) {
+            "ingreso"
+        } else if (isPaid && !isReceived) {
+            "gasto"
+        } else {
+            val idxReceived = lower.indexOf("received")
+            val idxPaid = if (lower.contains("paid")) lower.indexOf("paid") else Int.MAX_VALUE
+            val idxSent = if (lower.contains("sent to")) lower.indexOf("sent to") else Int.MAX_VALUE
+            val minExpense = minOf(idxPaid, idxSent)
+            if (idxReceived < minExpense) "ingreso" else "gasto"
+        }
 
-        val hasTransactionKeyword = combinedContent.contains("paid", ignoreCase = true) ||
-                combinedContent.contains("payment", ignoreCase = true) ||
-                combinedContent.contains("purchase", ignoreCase = true) ||
-                combinedContent.contains("spent", ignoreCase = true) ||
-                combinedContent.contains("received", ignoreCase = true) ||
-                combinedContent.contains("credited", ignoreCase = true) ||
-                combinedContent.contains("pago", ignoreCase = true) ||
-                combinedContent.contains("compra", ignoreCase = true) ||
-                combinedContent.contains("pagado", ignoreCase = true) ||
-                combinedContent.contains("tarjeta", ignoreCase = true) ||
-                combinedContent.contains("cargo", ignoreCase = true) ||
-                combinedContent.contains("bizum", ignoreCase = true) ||
-                combinedContent.contains("recibo", ignoreCase = true) ||
-                combinedContent.contains("transferencia", ignoreCase = true) ||
-                combinedContent.contains("ingreso", ignoreCase = true) ||
-                combinedContent.contains("abono", ignoreCase = true) ||
-                combinedContent.contains("disposición", ignoreCase = true) ||
-                combinedContent.contains("retirada", ignoreCase = true) ||
-                combinedContent.contains("laekumine", ignoreCase = true) ||
-                combinedContent.contains("makse", ignoreCase = true) ||
-                combinedContent.contains("kaarditehing", ignoreCase = true) ||
-                combinedContent.contains("tehing", ignoreCase = true) ||
-                combinedContent.contains("ost", ignoreCase = true)
-
-        val hasTransactionPatterns = combinedContent.contains("paid at", ignoreCase = true) ||
-                combinedContent.contains("paid to", ignoreCase = true) ||
-                combinedContent.contains("received from", ignoreCase = true)
-
-        val isFinancialNotification = hasCurrency || hasTransactionKeyword || hasTransactionPatterns
-        if (!isFinancialNotification) {
+        // Extraer importe monetario: si no hay un importe numérico positivo, no es una compra/ingreso
+        val monto = KontoNotificationManager.extraerMonto(combinedContent)
+        if (monto <= 0.0) {
+            Log.d(TAG, "Notificación Swedbank descartada (importe 0 o no detectable): $combinedContent")
             return
         }
 
         val comercio = KontoNotificationManager.extraerComercio(combinedContent)
 
         // 4. Mecanismo anti-duplicados estricto por compra (ventana de 10s para mismo banco, monto y comercio)
-        val purchaseKey = "$packageName|${"%.2f".format(java.util.Locale.US, monto)}|${comercio.uppercase()}"
+        val purchaseKey = "$packageName|${"%.2f".format(java.util.Locale.US, monto)}|${comercio.uppercase()}|$tipo"
         val currentTime = System.currentTimeMillis()
         if (purchaseKey == lastPurchaseKey && (currentTime - lastPurchaseTime) < DEDUPLICATE_WINDOW_MS) {
             Log.d(TAG, "Notificación duplicada ignorada (misma compra en 10s): $purchaseKey")
@@ -155,7 +139,7 @@ class BankNotificationListener : NotificationListenerService() {
         lastPurchaseKey = purchaseKey
         lastPurchaseTime = currentTime
 
-        Log.i(TAG, "Notificación bancaria procesada: [$packageName] $comercio -> $monto €")
+        Log.i(TAG, "Notificación bancaria procesada: [$packageName] ($tipo) $comercio -> $monto €")
 
         val (categoriaId, nombreCategoria) = KontoNotificationManager.resolverCategoria(this, combinedContent, comercio)
         val txId = "tx-noti-${System.currentTimeMillis()}-${(100..999).random()}"
@@ -167,7 +151,8 @@ class BankNotificationListener : NotificationListenerService() {
             monto = monto,
             comercio = comercio,
             categoriaId = categoriaId,
-            nombreCategoria = nombreCategoria
+            nombreCategoria = nombreCategoria,
+            tipo = tipo
         )
 
         // 6. SIEMPRE guardar en SharedPreferences para garantizar que la app nunca la pierda
@@ -179,7 +164,8 @@ class BankNotificationListener : NotificationListenerService() {
             monto = monto,
             comercio = comercio,
             categoriaId = categoriaId,
-            nombreCategoria = nombreCategoria
+            nombreCategoria = nombreCategoria,
+            tipo = tipo
         )
 
         // 7. Si MainActivity está visible en primer plano y React listo, notificar también en tiempo real
@@ -194,7 +180,8 @@ class BankNotificationListener : NotificationListenerService() {
                 comercio = comercio,
                 categoriaId = categoriaId,
                 nombreCategoria = nombreCategoria,
-                confirmado = false
+                confirmado = false,
+                tipo = tipo
             )
         }
     }
@@ -207,7 +194,8 @@ class BankNotificationListener : NotificationListenerService() {
         monto: Double,
         comercio: String,
         categoriaId: String,
-        nombreCategoria: String
+        nombreCategoria: String,
+        tipo: String = "gasto"
     ) {
         try {
             val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -224,6 +212,7 @@ class BankNotificationListener : NotificationListenerService() {
                 put("categoriaId", categoriaId)
                 put("nombreCategoria", nombreCategoria)
                 put("confirmado", false)
+                put("tipo", tipo)
                 put("timestamp", System.currentTimeMillis())
             }
 

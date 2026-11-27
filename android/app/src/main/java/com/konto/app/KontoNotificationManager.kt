@@ -53,15 +53,32 @@ object KontoNotificationManager {
         return 0.0
     }
 
+    fun extraerTipo(texto: String): String {
+        val lower = texto.lowercase()
+        val isReceived = lower.contains("received")
+        val isPaid = lower.contains("paid") || lower.contains("has been sent to") || lower.contains("sent to")
+
+        if (isReceived && !isPaid) return "ingreso"
+        if (isPaid && !isReceived) return "gasto"
+        if (isReceived && isPaid) {
+            val idxReceived = lower.indexOf("received")
+            val idxPaid = if (lower.contains("paid")) lower.indexOf("paid") else Int.MAX_VALUE
+            val idxSent = if (lower.contains("sent to")) lower.indexOf("sent to") else Int.MAX_VALUE
+            val minExpense = minOf(idxPaid, idxSent)
+            return if (idxReceived < minExpense) "ingreso" else "gasto"
+        }
+        return "gasto"
+    }
+
     fun extraerComercio(texto: String): String {
         val conectores = listOf(
-            """(?i)(?:paid at|makstud kohas)\s+([^,.\n]+)""".toRegex(),
-            """(?i)(?:paid to|makse saajale|payment to)\s+([^,.\n]+)""".toRegex(),
-            """(?i)(?:pago con tarjeta en|compra en)\s+([^,.\n]+)""".toRegex(),
-            """(?i)(?:received from|saadud saatjalt)\s+([^,.\n]+)""".toRegex(),
-            """(?i)(?:\bfrom\b)\s+([^,.\n]+)""".toRegex(),
-            """(?i)(?:\ben\b)\s+([^,.\n]+)""".toRegex(),
-            """(?i)(?:\bto\b)\s+([^,.\n]+)""".toRegex()
+            """(?i)(?:has been sent to)\s+([^,.\n]+)""".toRegex(),
+            """(?i)(?:sent to)\s+([^,.\n]+)""".toRegex(),
+            """(?i)(?:paid at)\s+([^,.\n]+)""".toRegex(),
+            """(?i)(?:paid to)\s+([^,.\n]+)""".toRegex(),
+            """(?i)(?:received from)\s+([^,.\n]+)""".toRegex(),
+            """(?i)(?:received)\s+([^,.\n]+)""".toRegex(),
+            """(?i)(?:paid)\s+([^,.\n]+)""".toRegex()
         )
 
         for (regex in conectores) {
@@ -92,7 +109,8 @@ object KontoNotificationManager {
             .trim()
 
         val limpioFallback = limpiarNombreComercio(fallback)
-        return if (limpioFallback.isNotEmpty()) limpioFallback else "Comercio"
+        val esIngreso = texto.lowercase().contains("received")
+        return if (limpioFallback.isNotEmpty()) limpioFallback else (if (esIngreso) "Ingreso Swedbank" else "Gasto Swedbank")
     }
 
     private fun limpiarNombreComercio(nombre: String): String {
@@ -187,7 +205,8 @@ object KontoNotificationManager {
         monto: Double,
         comercio: String,
         categoriaId: String,
-        nombreCategoria: String
+        nombreCategoria: String,
+        tipo: String = "gasto"
     ) {
         crearCanalNotificaciones(context)
 
@@ -200,9 +219,24 @@ object KontoNotificationManager {
             String.format(java.util.Locale.US, "%.2f €", monto)
         }
 
-        val titulo = "Konto • $montoFormateado en $comercio"
-        val textoCorto = "Registrado en «$nombreCategoria»"
-        val textoExpandido = "Cargo de $montoFormateado en $comercio registrado en la categoría «$nombreCategoria».\n\nPulsa «Aceptar» si es correcto o «Modificar» para cambiar de categoría."
+        val esIngreso = tipo == "ingreso"
+        val titulo = if (esIngreso) {
+            "Konto • +$montoFormateado recibido de $comercio"
+        } else {
+            "Konto • -$montoFormateado en $comercio"
+        }
+
+        val textoCorto = if (esIngreso) {
+            "Ingreso para tu presupuesto disponible"
+        } else {
+            "Registrado en «$nombreCategoria»"
+        }
+
+        val textoExpandido = if (esIngreso) {
+            "Ingreso de $montoFormateado recibido de $comercio.\n\nPulsa «Aceptar» para sumarlo directamente a tu disponible del ciclo."
+        } else {
+            "Cargo de $montoFormateado en $comercio registrado en la categoría «$nombreCategoria».\n\nPulsa «Aceptar» si es correcto o «Modificar» para cambiar de categoría."
+        }
 
         // Intent al tocar el cuerpo de la notificación
         val tapIntent = Intent(context, MainActivity::class.java).apply {
@@ -210,6 +244,7 @@ object KontoNotificationManager {
             putExtra("action", "view_tx")
             putExtra("tx_id", txId)
             putExtra("notif_id", notifId)
+            putExtra("tipo", tipo)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
         val tapPendingIntent = PendingIntent.getActivity(
@@ -226,6 +261,7 @@ object KontoNotificationManager {
             putExtra("notif_id", notifId)
             putExtra("amount", montoFormateado)
             putExtra("category_name", nombreCategoria)
+            putExtra("tipo", tipo)
         }
         val acceptPendingIntent = PendingIntent.getBroadcast(
             context,
@@ -241,6 +277,7 @@ object KontoNotificationManager {
             putExtra("notif_id", notifId)
             putExtra("amount", montoFormateado)
             putExtra("comercio", comercio)
+            putExtra("tipo", tipo)
         }
         val denyPendingIntent = PendingIntent.getBroadcast(
             context,
@@ -255,6 +292,7 @@ object KontoNotificationManager {
             putExtra("action", "modify_category")
             putExtra("tx_id", txId)
             putExtra("notif_id", notifId)
+            putExtra("tipo", tipo)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
         val modifyPendingIntent = PendingIntent.getActivity(

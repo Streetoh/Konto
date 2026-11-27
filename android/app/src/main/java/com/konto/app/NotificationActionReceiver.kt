@@ -90,14 +90,17 @@ class NotificationActionReceiver : BroadcastReceiver() {
         val notifId = intent.getIntExtra("notif_id", -1)
         val categoryName = intent.getStringExtra("category_name") ?: "su categoría"
         val amount = intent.getStringExtra("amount") ?: ""
+        val tipo = intent.getStringExtra("tipo") ?: "gasto"
 
-        Log.i(TAG, "Acción recibida: $action para txId: $txId")
+        Log.i(TAG, "Acción recibida: $action para txId: $txId (tipo: $tipo)")
 
         // Cancelar la notificación al pulsar Aceptar o Denegar
         if (notifId != -1) {
             val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             notificationManager?.cancel(notifId)
         }
+
+        val esIngreso = tipo == "ingreso"
 
         if (action == "com.konto.app.ACTION_ACCEPT_TX") {
             // SIEMPRE marcar en SharedPreferences para garantizar que al abrir la app esté confirmada
@@ -109,9 +112,15 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 activity.confirmTransactionFromNotification(txId)
             }
 
+            val mensajeExito = if (esIngreso) {
+                "✓ Ingreso ${if (amount.isNotEmpty()) "$amount " else ""}sumado a tu disponible"
+            } else {
+                "✓ Cargo ${if (amount.isNotEmpty()) "$amount " else ""}confirmado en $categoryName"
+            }
+
             Toast.makeText(
                 context,
-                "✓ Cargo ${if (amount.isNotEmpty()) "$amount " else ""}confirmado en $categoryName",
+                mensajeExito,
                 Toast.LENGTH_SHORT
             ).show()
         } else if (action == "com.konto.app.ACTION_DENY_TX") {
@@ -123,9 +132,15 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 activity.discardTransactionFromNotification(txId)
             }
 
+            val mensajeDescarte = if (esIngreso) {
+                "✕ Ingreso ${if (amount.isNotEmpty()) "$amount " else ""}descartado"
+            } else {
+                "✕ Cargo ${if (amount.isNotEmpty()) "$amount " else ""}descartado"
+            }
+
             Toast.makeText(
                 context,
-                "✕ Cargo ${if (amount.isNotEmpty()) "$amount " else ""}descartado",
+                mensajeDescarte,
                 Toast.LENGTH_SHORT
             ).show()
         }
